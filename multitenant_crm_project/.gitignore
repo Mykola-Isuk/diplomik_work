@@ -1,0 +1,25 @@
+# Node / Frontend
+node_modules/
+frontend/dist/
+frontend/.vite/
+
+# Python / Backend
+__pycache__/
+*.py[cod]
+*.so
+venv/
+.venv/
+env/
+.pytest_cache/
+
+# Databases & Local state
+*.db
+*.sqlite
+*.sqlite3
+
+# Environment & IDE
+.env
+.env.local
+.vscode/
+.idea/
+.DS_Store
