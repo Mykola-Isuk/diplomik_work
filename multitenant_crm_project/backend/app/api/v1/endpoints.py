@@ -1,20 +1,40 @@
+import hmac
+import hashlib
+import os
 import uuid
-from datetime import datetime
-from fastapi import APIRouter, Depends, HTTPException
+from datetime import datetime, timedelta, timezone
+
+import jwt
+from fastapi import APIRouter, Depends, Header, HTTPException, Request
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel
-from sqlalchemy import select, String
+from sqlalchemy import String, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.session import get_db
+from app.ml.revenue_forecaster import HybridRevenueForecaster, SyntheticCRMDataGenerator
 from app.models.crm_models import (
-    Tenant, User, Service, CustomFieldDefinition, FieldUsageMetric, Booking, SchemaMigrationLog
+    Booking,
+    CustomFieldDefinition,
+    FieldUsageMetric,
+    SchemaMigrationLog,
+    Service,
+    Tenant,
+    User,
 )
 from app.services.adaptive_storage import AdaptiveStorageEngine
-from app.services.report_builder import DynamicReportBuilder
 from app.services.booking_payment_service import BookingDispatchService, PaymentGatewayService
-from app.ml.revenue_forecaster import SyntheticCRMDataGenerator, HybridRevenueForecaster
+from app.services.report_builder import DynamicReportBuilder
 
 router = APIRouter()
+
+JWT_SECRET = os.getenv("JWT_SECRET", "change-me-in-production-secret-key")
+JWT_ALGORITHM = "HS256"
+JWT_EXPIRE_HOURS = 12
+WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "change-me-webhook-secret")
+DEBUG = os.getenv("DEBUG", "false").lower() == "true"
+
+bearer_scheme = HTTPBearer(auto_error=False)
 
 TENANT_META = {
     "automaster": {
@@ -72,6 +92,34 @@ class LoginRequest(BaseModel):
     password: str
 
 
+def _create_jwt(payload: dict) -> str:
+    data = payload.copy()
+    data["exp"] = datetime.now(timezone.utc) + timedelta(hours=JWT_EXPIRE_HOURS)
+    return jwt.encode(data, JWT_SECRET, algorithm=JWT_ALGORITHM)
+
+
+async def get_current_user(
+    credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
+) -> dict:
+    if not credentials or credentials.scheme.lower() != "bearer":
+        raise HTTPException(status_code=401, detail="Потрібна авторизація (Bearer token)")
+    try:
+        return jwt.decode(credentials.credentials, JWT_SECRET, algorithms=[JWT_ALGORITHM])
+    except jwt.ExpiredSignatureError:
+        raise HTTPException(status_code=401, detail="Термін дії токена минув")
+    except jwt.InvalidTokenError:
+        raise HTTPException(status_code=401, detail="Недійсний токен")
+
+
+def _assert_tenant_access(user: dict, tenant_id: str):
+    if user.get("role") == "PLATFORM_ADMIN":
+        return
+    if user.get("role") == "CLIENT":
+        return
+    if user.get("tenant_id") and str(user["tenant_id"]) != str(tenant_id):
+        raise HTTPException(status_code=403, detail="Немає доступу до цього бізнесу")
+
+
 def _match_id(col, val):
     s = str(val)
     if isinstance(col.type, String):
@@ -95,13 +143,16 @@ def _coerce_fk(col, val):
 
 
 def _serialize_tenant(t: Tenant) -> dict:
-    meta = TENANT_META.get(t.slug, {
-        "city": "Харків",
-        "address": "вул. Сумська, 45",
-        "rating": 4.7,
-        "reviews_count": 64,
-        "description": "Сервісний центр та попередній онлайн-запис клієнтів.",
-    })
+    meta = TENANT_META.get(
+        t.slug,
+        {
+            "city": "Харків",
+            "address": "вул. Сумська, 45",
+            "rating": 4.7,
+            "reviews_count": 64,
+            "description": "Сервісний центр та попередній онлайн-запис клієнтів.",
+        },
+    )
     return {
         "id": str(t.id),
         "name": t.name,
@@ -116,6 +167,55 @@ def _serialize_tenant(t: Tenant) -> dict:
     }
 
 
+def _serialize_user(u: User) -> dict:
+    """Ніколи не повертаємо password_hash у відповідях API."""
+    return {
+        "id": str(u.id),
+        "tenant_id": str(u.tenant_id) if u.tenant_id else None,
+        "role": u.role,
+        "full_name": u.full_name,
+        "email": u.email,
+        "phone": u.phone,
+        "no_show_count": u.no_show_count,
+        "total_visits": u.total_visits,
+        "no_show_rate": u.no_show_rate,
+        "specialization": u.specialization,
+        "is_available": u.is_available,
+        "work_start_hour": u.work_start_hour,
+        "work_end_hour": u.work_end_hour,
+    }
+
+
+def _serialize_service(s: Service) -> dict:
+    return {
+        "id": str(s.id),
+        "tenant_id": str(s.tenant_id),
+        "name": s.name,
+        "description": s.description,
+        "duration_minutes": s.duration_minutes,
+        "base_price": float(s.base_price),
+        "is_active": s.is_active,
+    }
+
+
+def _serialize_booking(b: Booking) -> dict:
+    return {
+        "id": str(b.id),
+        "tenant_id": str(b.tenant_id),
+        "client_id": str(b.client_id),
+        "staff_id": str(b.staff_id) if b.staff_id else None,
+        "service_id": str(b.service_id),
+        "start_time": b.start_time.isoformat() if b.start_time else None,
+        "end_time": b.end_time.isoformat() if b.end_time else None,
+        "status": b.status,
+        "total_price": float(b.total_price),
+        "deposit_amount": float(getattr(b, "deposit_amount", 0.0) or 0.0),
+        "custom_attributes": b.custom_attributes or {},
+        "notes": b.notes,
+        "expires_at": b.expires_at.isoformat() if b.expires_at else None,
+    }
+
+
 @router.get("/tenants")
 async def list_tenants(db: AsyncSession = Depends(get_db)):
     res = await db.execute(select(Tenant))
@@ -123,7 +223,13 @@ async def list_tenants(db: AsyncSession = Depends(get_db)):
 
 
 @router.get("/tenants/{tenant_id}/overview")
-async def get_tenant_overview(tenant_id: str, db: AsyncSession = Depends(get_db)):
+async def get_tenant_overview(
+    tenant_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
+    _assert_tenant_access(current_user, tenant_id)
+
     tenant = (await db.execute(select(Tenant).where(_match_id(Tenant.id, tenant_id)))).scalar_one_or_none()
     if not tenant:
         raise HTTPException(404, "Tenant not found")
@@ -132,13 +238,25 @@ async def get_tenant_overview(tenant_id: str, db: AsyncSession = Depends(get_db)
     users = (await db.execute(select(User).where(_match_id(User.tenant_id, tenant_id)))).scalars().all()
     fields = (await db.execute(select(CustomFieldDefinition).where(_match_id(CustomFieldDefinition.tenant_id, tenant_id)))).scalars().all()
     metrics = (await db.execute(select(FieldUsageMetric).where(_match_id(FieldUsageMetric.tenant_id, tenant_id)))).scalars().all()
-    bookings = (await db.execute(select(Booking).where(_match_id(Booking.tenant_id, tenant_id)).order_by(Booking.start_time.desc()).limit(50))).scalars().all()
-    mig_logs = (await db.execute(select(SchemaMigrationLog).where(_match_id(SchemaMigrationLog.tenant_id, tenant_id)).order_by(SchemaMigrationLog.created_at.desc()))).scalars().all()
+    bookings = (
+        await db.execute(
+            select(Booking)
+            .where(_match_id(Booking.tenant_id, tenant_id))
+            .order_by(Booking.start_time.desc())
+            .limit(50)
+        )
+    ).scalars().all()
+    mig_logs = (
+        await db.execute(
+            select(SchemaMigrationLog)
+            .where(_match_id(SchemaMigrationLog.tenant_id, tenant_id))
+            .order_by(SchemaMigrationLog.created_at.desc())
+        )
+    ).scalars().all()
 
     metrics_map = {str(m.field_definition_id): m for m in metrics}
     enriched_fields = []
     for f in fields:
-        # Автоматично замінюємо технічне поле VIN-код на Модель автомобіля для СТО
         f_key = "car_model" if f.field_key == "vin_code" else f.field_key
         f_label = "Модель автомобіля" if f.field_key == "vin_code" else f.label
         m = metrics_map.get(str(f.id))
@@ -159,17 +277,38 @@ async def get_tenant_overview(tenant_id: str, db: AsyncSession = Depends(get_db)
 
     return {
         "tenant": _serialize_tenant(tenant),
-        "services": services,
-        "staff": [u for u in users if u.role == "STAFF"],
-        "clients": [u for u in users if u.role == "CLIENT"],
+        "services": [_serialize_service(s) for s in services],
+        "staff": [_serialize_user(u) for u in users if u.role == "STAFF"],
+        "clients": [_serialize_user(u) for u in users if u.role == "CLIENT"],
         "custom_fields": enriched_fields,
-        "recent_bookings": bookings,
-        "migration_logs": mig_logs,
+        "recent_bookings": [_serialize_booking(b) for b in bookings],
+        "migration_logs": [
+            {
+                "id": str(ml.id),
+                "direction": ml.direction,
+                "physical_column_name": ml.physical_column_name,
+                "rows_backfilled": ml.rows_backfilled,
+                "duration_ms": float(ml.duration_ms),
+                "before_avg_query_ms": float(ml.before_avg_query_ms) if ml.before_avg_query_ms is not None else None,
+                "after_avg_query_ms": float(ml.after_avg_query_ms) if ml.after_avg_query_ms is not None else None,
+                "created_at": ml.created_at.isoformat() if ml.created_at else None,
+            }
+            for ml in mig_logs
+        ],
     }
 
 
 @router.post("/tenants/{tenant_id}/custom-fields")
-async def create_custom_field(tenant_id: str, payload: CustomFieldCreate, db: AsyncSession = Depends(get_db)):
+async def create_custom_field(
+    tenant_id: str,
+    payload: CustomFieldCreate,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
+    _assert_tenant_access(current_user, tenant_id)
+    if current_user.get("role") not in ("PLATFORM_ADMIN", "TENANT_OWNER"):
+        raise HTTPException(403, "Тільки власник бізнесу або адміністратор може змінювати схему")
+
     cf = CustomFieldDefinition(
         tenant_id=_coerce_fk(CustomFieldDefinition.tenant_id, tenant_id),
         field_key=payload.field_key,
@@ -181,14 +320,31 @@ async def create_custom_field(tenant_id: str, payload: CustomFieldCreate, db: As
     )
     db.add(cf)
     await db.flush()
-    db.add(FieldUsageMetric(field_definition_id=cf.id, tenant_id=_coerce_fk(FieldUsageMetric.tenant_id, tenant_id)))
+    db.add(
+        FieldUsageMetric(
+            field_definition_id=cf.id,
+            tenant_id=_coerce_fk(FieldUsageMetric.tenant_id, tenant_id),
+        )
+    )
     await db.commit()
     await db.refresh(cf)
-    return cf
+    return {
+        "id": str(cf.id),
+        "field_key": cf.field_key,
+        "label": cf.label,
+        "data_type": cf.data_type,
+        "storage_tier": cf.storage_tier,
+    }
 
 
 @router.post("/tenants/{tenant_id}/bookings")
-async def create_booking(tenant_id: str, payload: BookingCreateRequest, db: AsyncSession = Depends(get_db)):
+async def create_booking(
+    tenant_id: str,
+    payload: BookingCreateRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
+    _assert_tenant_access(current_user, tenant_id)
     try:
         booking, payment = await BookingDispatchService.create_booking(
             db=db,
@@ -200,21 +356,40 @@ async def create_booking(tenant_id: str, payload: BookingCreateRequest, db: Asyn
             custom_attributes=payload.custom_attributes,
             provider=payload.payment_provider,
         )
-        return {"booking": booking, "payment": payment}
+        return {"booking": _serialize_booking(booking), "payment": payment}
     except ValueError as e:
         raise HTTPException(400, str(e))
 
 
 @router.post("/bookings/{booking_id}/pay-webhook")
-async def simulate_payment_webhook(booking_id: str, success: bool = True, db: AsyncSession = Depends(get_db)):
+async def payment_webhook(
+    booking_id: str,
+    request: Request,
+    success: bool = True,
+    x_webhook_signature: str | None = Header(default=None),
+    db: AsyncSession = Depends(get_db),
+):
+    body = await request.body()
+    expected_sig = hmac.new(WEBHOOK_SECRET.encode(), body, hashlib.sha256).hexdigest()
+
+    if not DEBUG and (not x_webhook_signature or not hmac.compare_digest(x_webhook_signature, expected_sig)):
+        raise HTTPException(status_code=403, detail="Недійсний HMAC-підпис вебхука")
+
     try:
         return await PaymentGatewayService.process_webhook(db, booking_id, success=success)
     except ValueError as e:
-        raise HTTPException(404, str(e))
+        raise HTTPException(400, str(e))
 
 
 @router.post("/tenants/{tenant_id}/bookings/{booking_id}/status/{target_status}")
-async def change_booking_status(tenant_id: str, booking_id: str, target_status: str, db: AsyncSession = Depends(get_db)):
+async def change_booking_status(
+    tenant_id: str,
+    booking_id: str,
+    target_status: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
+    _assert_tenant_access(current_user, tenant_id)
     try:
         return await BookingDispatchService.transition_booking(db, tenant_id, booking_id, target_status)
     except ValueError as e:
@@ -222,7 +397,13 @@ async def change_booking_status(tenant_id: str, booking_id: str, target_status: 
 
 
 @router.post("/tenants/{tenant_id}/reports/dynamic")
-async def build_dynamic_report(tenant_id: str, payload: ReportRequest, db: AsyncSession = Depends(get_db)):
+async def build_dynamic_report(
+    tenant_id: str,
+    payload: ReportRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
+    _assert_tenant_access(current_user, tenant_id)
     try:
         return await DynamicReportBuilder.run_custom_field_report(
             db=db,
@@ -239,17 +420,34 @@ async def build_dynamic_report(tenant_id: str, payload: ReportRequest, db: Async
 
 
 @router.post("/adaptive-storage/fields/{field_id}/promote")
-async def force_promote_field(field_id: str, db: AsyncSession = Depends(get_db)):
+async def force_promote_field(
+    field_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
+    if current_user.get("role") not in ("PLATFORM_ADMIN", "TENANT_OWNER"):
+        raise HTTPException(403, "Недостатньо прав")
     return await AdaptiveStorageEngine.promote_field_to_column(db, field_id)
 
 
 @router.post("/adaptive-storage/fields/{field_id}/demote")
-async def force_demote_field(field_id: str, db: AsyncSession = Depends(get_db)):
+async def force_demote_field(
+    field_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
+    if current_user.get("role") not in ("PLATFORM_ADMIN", "TENANT_OWNER"):
+        raise HTTPException(403, "Недостатньо прав")
     return await AdaptiveStorageEngine.demote_cold_field_to_jsonb(db, field_id)
 
 
 @router.post("/tenants/{tenant_id}/forecast")
-async def run_revenue_forecast(tenant_id: str, payload: ForecastRequest):
+async def run_revenue_forecast(
+    tenant_id: str,
+    payload: ForecastRequest,
+    current_user: dict = Depends(get_current_user),
+):
+    _assert_tenant_access(current_user, tenant_id)
     history_df, future_df = SyntheticCRMDataGenerator.generate_history_and_calendar(
         days_history=payload.days_history,
         forecast_horizon=payload.forecast_horizon,
@@ -314,10 +512,17 @@ async def login(payload: LoginRequest, db: AsyncSession = Depends(get_db)):
         if t:
             tenant_id = str(t.id)
 
+    token = _create_jwt({
+        "sub": payload.email.strip().lower(),
+        "role": acc["role"],
+        "tenant_id": tenant_id,
+    })
+
     return {
-        "access_token": f"demo-jwt-{acc['role'].lower()}-{uuid.uuid4().hex[:8]}",
+        "access_token": token,
+        "token_type": "bearer",
         "user": {
-            "email": payload.email,
+            "email": payload.email.strip().lower(),
             "full_name": acc["full_name"],
             "role": acc["role"],
             "tenant_id": tenant_id,

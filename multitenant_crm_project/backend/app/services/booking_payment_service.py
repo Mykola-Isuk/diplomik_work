@@ -4,13 +4,17 @@ import hmac
 import json
 import uuid
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from sqlalchemy import select, and_, text
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.crm_models import Booking, Payment, User, Service, CustomFieldDefinition
 from app.core.config import settings
 
 
+DEPOSIT_RATE = Decimal("0.20")
+
 ALLOWED_TRANSITIONS = {
+    "PENDING_PAYMENT": {"CONFIRMED", "CANCELLED"},
     "PENDING": {"CONFIRMED", "CANCELLED"},
     "CONFIRMED": {"IN_PROGRESS", "CANCELLED", "RESCHEDULING", "NO_SHOW"},
     "RESCHEDULING": {"CONFIRMED", "CANCELLED"},
@@ -20,6 +24,8 @@ ALLOWED_TRANSITIONS = {
     "NO_SHOW": set(),
 }
 
+ACTIVE_SLOT_STATUSES = ["PENDING_PAYMENT", "PENDING", "CONFIRMED", "IN_PROGRESS"]
+
 
 class BookingDispatchService:
     """
@@ -28,8 +34,25 @@ class BookingDispatchService:
     """
 
     @staticmethod
+    async def is_staff_available(
+        db: AsyncSession,
+        tenant_id: str,
+        staff_id: str,
+        start_time: datetime,
+        end_time: datetime,
+    ) -> bool:
+        overlap_stmt = select(Booking).where(
+            Booking.tenant_id == tenant_id,
+            Booking.staff_id == staff_id,
+            Booking.status.in_(ACTIVE_SLOT_STATUSES),
+            and_(Booking.start_time < end_time, Booking.end_time > start_time),
+        )
+        conflict = (await db.execute(overlap_stmt)).scalar_one_or_none()
+        return conflict is None
+
+    @classmethod
     async def find_available_staff(
-        db: AsyncSession, tenant_id: str, start_time: datetime, end_time: datetime
+        cls, db: AsyncSession, tenant_id: str, start_time: datetime, end_time: datetime
     ) -> User | None:
         staff_stmt = select(User).where(
             User.tenant_id == tenant_id, User.role == "STAFF", User.is_available == True
@@ -37,14 +60,7 @@ class BookingDispatchService:
         specialists = (await db.execute(staff_stmt)).scalars().all()
 
         for sp in specialists:
-            overlap_stmt = select(Booking).where(
-                Booking.tenant_id == tenant_id,
-                Booking.staff_id == sp.id,
-                Booking.status.in_(["PENDING", "CONFIRMED", "IN_PROGRESS"]),
-                and_(Booking.start_time < end_time, Booking.end_time > start_time),
-            )
-            conflict = (await db.execute(overlap_stmt)).scalar_one_or_none()
-            if not conflict:
+            if await cls.is_staff_available(db, tenant_id, str(sp.id), start_time, end_time):
                 return sp
         return None
 
@@ -61,10 +77,20 @@ class BookingDispatchService:
         provider: str = "LIQPAY",
     ) -> tuple[Booking, Payment]:
         custom_attributes = custom_attributes or {}
-        srv = (await db.execute(select(Service).where(Service.id == service_id, Service.tenant_id == tenant_id))).scalar_one()
+        srv = (
+            await db.execute(
+                select(Service).where(Service.id == service_id, Service.tenant_id == tenant_id)
+            )
+        ).scalar_one_or_none()
+        if not srv:
+            raise ValueError("Послугу не знайдено")
+
         end_time = start_time + timedelta(minutes=srv.duration_minutes)
 
-        if not staff_id:
+        if staff_id:
+            if not await cls.is_staff_available(db, tenant_id, staff_id, start_time, end_time):
+                raise ValueError("Обраний майстер вже зайнятий на цей часовий слот")
+        else:
             specialist = await cls.find_available_staff(db, tenant_id, start_time, end_time)
             if not specialist:
                 raise ValueError("Немає вільних майстрів на обраний часовий слот")
@@ -76,6 +102,9 @@ class BookingDispatchService:
             if cf.is_required and cf.field_key not in custom_attributes:
                 raise ValueError(f"Обов'язкове поле '{cf.label}' ({cf.field_key}) не заповнено")
 
+        total_price = Decimal(str(srv.base_price))
+        deposit_amount = (total_price * DEPOSIT_RATE).quantize(Decimal("0.01"))
+
         booking = Booking(
             tenant_id=tenant_id,
             client_id=client_id,
@@ -83,8 +112,9 @@ class BookingDispatchService:
             service_id=service_id,
             start_time=start_time,
             end_time=end_time,
-            status="PENDING",
-            total_price=srv.base_price,
+            status="PENDING_PAYMENT",
+            total_price=total_price,
+            deposit_amount=deposit_amount,
             custom_attributes=custom_attributes,
             expires_at=datetime.now(timezone.utc) + timedelta(minutes=15),
         )
@@ -102,7 +132,10 @@ class BookingDispatchService:
                     {"val": custom_attributes[cf.field_key], "bid": str(booking.id)},
                 )
 
-        payment = PaymentGatewayService.create_invoice(tenant_id, booking.id, float(srv.base_price), provider)
+        # Рахунок виставляється саме на суму депозиту (20%)
+        payment = PaymentGatewayService.create_invoice(
+            tenant_id, booking.id, float(deposit_amount), provider
+        )
         db.add(payment)
         await db.commit()
         await db.refresh(booking)
@@ -131,7 +164,9 @@ class BookingDispatchService:
             client.total_visits += 1
             client.no_show_count += 1
         elif target_status == "CANCELLED":
-            pay = (await db.execute(select(Payment).where(Payment.booking_id == booking.id))).scalar_one_or_none()
+            pay = (
+                await db.execute(select(Payment).where(Payment.booking_id == booking.id))
+            ).scalar_one_or_none()
             if pay and pay.status == "PAID":
                 pay.status = "REFUNDED"
 
@@ -153,7 +188,7 @@ class PaymentGatewayService:
                 "action": "pay",
                 "amount": amount,
                 "currency": "UAH",
-                "description": f"Оплата бронювання #{str(booking_id)[:8]}",
+                "description": f"Депозит 20% за бронювання #{str(booking_id)[:8]}",
                 "order_id": str(booking_id),
             }
             data_b64 = base64.b64encode(json.dumps(payload).encode()).decode()
@@ -183,6 +218,12 @@ class PaymentGatewayService:
         if not pay or not booking:
             raise ValueError("Платіж або бронювання не знайдено")
 
+        target_status = "CONFIRMED" if success else "CANCELLED"
+        if target_status not in ALLOWED_TRANSITIONS.get(booking.status, set()):
+            raise ValueError(
+                f"Недозволений перехід через платіжний вебхук: {booking.status} -> {target_status}"
+            )
+
         if success:
             pay.status = "PAID"
             pay.paid_at = datetime.now(timezone.utc)
@@ -191,5 +232,10 @@ class PaymentGatewayService:
             pay.status = "FAILED"
             booking.status = "CANCELLED"
 
+        booking.updated_at = datetime.now(timezone.utc)
         await db.commit()
-        return {"booking_id": str(booking_id), "payment_status": pay.status, "booking_status": booking.status}
+        return {
+            "booking_id": str(booking_id),
+            "payment_status": pay.status,
+            "booking_status": booking.status,
+        }
