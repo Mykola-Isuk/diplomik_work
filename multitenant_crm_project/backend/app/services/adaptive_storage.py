@@ -128,7 +128,7 @@ class AdaptiveStorageEngine:
             select(CustomFieldDefinition).where(CustomFieldDefinition.id == field_definition_id)
         )
         field_def = res.scalar_one_or_none()
-        if not field_def or field_def.storage_tier != "JSON":
+        if not field_def or field_def.storage_tier != "JSONB":
             return {"migrated": False, "reason": "Not eligible or already migrated"}
 
         tenant = (

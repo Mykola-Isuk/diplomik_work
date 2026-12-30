@@ -223,7 +223,10 @@ export default function App() {
       const results = await Promise.all(
         tenantsList.map(async (t) => {
           if (String(t.id).startsWith('local_tenant_')) return [];
-          const res = await fetch(`${API}/tenants/${t.id}/overview`);
+          const token = localStorage.getItem('crm_token') || localStorage.getItem('token') || localStorage.getItem('access_token');
+          const res = await fetch(`${API}/tenants/${t.id}/overview`, {
+            headers: token ? { Authorization: `Bearer ${token}` } : {},
+       });          
           if (!res.ok) return [];
           const ov = await res.json();
           const sMap = Object.fromEntries((ov.services || []).map((s) => [String(s.id), s]));
@@ -717,12 +720,21 @@ const baseSpecialists = isAutoService
       return;
     }
 
+    const token =
+      localStorage.getItem('crm_token') ||
+      localStorage.getItem('token') ||
+      localStorage.getItem('access_token');
+
     const res = await fetch(`${API}/tenants/${selectedTenantId}/bookings`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
       body: JSON.stringify({
         client_id: clientId,
         service_id: serviceId,
+        staff_id: selectedStaffId || null, // <-- заміни на свою змінну вибору майстра (якщо вона є)
         start_time: startTimeIso,
         custom_attributes: payloadAttrs,
         payment_provider: provider,
@@ -874,20 +886,35 @@ const baseSpecialists = isAutoService
   };
 
   const handleRunReport = async () => {
-    const res = await fetch(`${API}/tenants/${selectedTenantId}/reports/dynamic`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ group_by_field: reportGroupField, auto_promote: true }),
-    });
-    const data = await res.json();
-    setReportResult(data);
-    loadOverview(selectedTenantId);
-  };
+  if (!selectedTenantId || String(selectedTenantId).startsWith('local_tenant_')) {
+    return;
+  }
+  const token = localStorage.getItem('crm_token') || localStorage.getItem('token') || localStorage.getItem('access_token');
+  const res = await fetch(`${API}/tenants/${selectedTenantId}/reports/dynamic`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    },
+    body: JSON.stringify({ group_by_field: reportGroupField, auto_promote: true }),
+  });
+  if (!res.ok) {
+    console.error('Report error:', res.status, await res.text());
+    return;
+  }
+  const data = await res.json();
+  setReportResult(data);
+  loadOverview(selectedTenantId);
+};
 
-  const handleManualPromote = async (fieldId) => {
-    await fetch(`${API}/adaptive-storage/fields/${fieldId}/promote`, { method: 'POST' });
-    loadOverview(selectedTenantId);
-  };
+ const handleManualPromote = async (fieldId) => {
+  const token = localStorage.getItem('crm_token') || localStorage.getItem('token') || localStorage.getItem('access_token');
+  await fetch(`${API}/adaptive-storage/fields/${fieldId}/promote`, {
+    method: 'POST',
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+  });
+  loadOverview(selectedTenantId);
+};
 
   const handleManualDemote = async (fieldId) => {
     await fetch(`${API}/adaptive-storage/fields/${fieldId}/demote`, { method: 'POST' });
@@ -2943,13 +2970,13 @@ const baseSpecialists = isAutoService
                     </tr>
                   </thead>
                   <tbody className="divide-y">
-                    {reportResult.rows.map((r, i) => (
+                    {(reportResult?.rows || []).map((r, i) => (
                       <tr key={i}>
                         <td className="p-3 font-bold">{r.dimension}</td>
                         <td className="p-3">{r.booking_count}</td>
-                        <td className="p-3 text-emerald-700 font-bold">{r.total_revenue.toFixed(2)} грн</td>
-                        <td className="p-3">{r.avg_ticket.toFixed(2)} грн</td>
-                      </tr>
+                       <td className="p-3 text-emerald-700 font-bold">{Number(r.total_revenue || 0).toFixed(2)} грн</td>
+                       <td className="p-3">{Number(r.avg_ticket || 0).toFixed(2)} грн</td>
+                     </tr>
                     ))}
                   </tbody>
                 </table>

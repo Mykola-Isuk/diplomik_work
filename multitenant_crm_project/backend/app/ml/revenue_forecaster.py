@@ -37,33 +37,44 @@ class SyntheticCRMDataGenerator:
             dow_mult = {0: 0.82, 1: 0.90, 2: 0.95, 3: 1.05, 4: 1.28, 5: 1.38, 6: 0.62}[dow]
             season_mult = 1.0 + 0.14 * np.sin(2 * np.pi * day_of_year / 365.25)
             trend_mult = 1.0 + (i / 365.0) * 0.18
-            is_holiday = 1 if (cur_date.month == 12 and cur_date.day >= 20) or (cur_date.month == 5 and cur_date.day <= 5) else 0
+            is_holiday = (
+                1
+                if (cur_date.month == 12 and cur_date.day >= 20)
+                or (cur_date.month == 5 and cur_date.day <= 5)
+                else 0
+            )
             holiday_mult = 1.22 if is_holiday else 1.0
 
-            expected_bookings = base_daily_bookings * dow_mult * season_mult * trend_mult * holiday_mult
+            expected_bookings = (
+                base_daily_bookings * dow_mult * season_mult * trend_mult * holiday_mult
+            )
             actual_bookings = max(1, int(rng.poisson(expected_bookings)))
 
-            tickets = rng.normal(avg_ticket, avg_ticket * 0.18, size=actual_bookings).clip(200, avg_ticket * 2.5)
+            tickets = rng.normal(
+                avg_ticket, avg_ticket * 0.18, size=actual_bookings
+            ).clip(200, avg_ticket * 2.5)
             no_shows = rng.binomial(actual_bookings, no_show_rate)
             completed = actual_bookings - no_shows
             realized_revenue = float(np.sum(tickets[:completed]))
             gross_booked_revenue = float(np.sum(tickets))
 
-            records.append({
-                "date": pd.Timestamp(cur_date),
-                "dow": dow,
-                "day_of_year": day_of_year,
-                "month": cur_date.month,
-                "is_weekend": 1 if dow >= 5 else 0,
-                "is_holiday": is_holiday,
-                "trend_idx": i,
-                "total_bookings": actual_bookings,
-                "completed_bookings": completed,
-                "no_shows": no_shows,
-                "gross_booked_revenue": round(gross_booked_revenue, 2),
-                "realized_revenue": round(realized_revenue, 2),
-                "is_future": cur_date >= today,
-            })
+            records.append(
+                {
+                    "date": pd.Timestamp(cur_date),
+                    "dow": dow,
+                    "day_of_year": day_of_year,
+                    "month": cur_date.month,
+                    "is_weekend": 1 if dow >= 5 else 0,
+                    "is_holiday": is_holiday,
+                    "trend_idx": i,
+                    "total_bookings": actual_bookings,
+                    "completed_bookings": completed,
+                    "no_shows": no_shows,
+                    "gross_booked_revenue": round(gross_booked_revenue, 2),
+                    "realized_revenue": round(realized_revenue, 2),
+                    "is_future": cur_date >= today,
+                }
+            )
 
         df = pd.DataFrame(records)
         history_df = df[~df["is_future"]].copy().reset_index(drop=True)
@@ -73,9 +84,14 @@ class SyntheticCRMDataGenerator:
         walkin_revenues = []
         for idx, row in future_df.iterrows():
             days_ahead = idx + 1
-            fill_ratio = float(np.clip(0.88 * np.exp(-0.11 * days_ahead) + rng.normal(0, 0.04), 0.10, 0.95))
+            fill_ratio = float(
+                np.clip(0.88 * np.exp(-0.11 * days_ahead) + rng.normal(0, 0.04), 0.10, 0.95)
+            )
             confirmed_gross = round(row["gross_booked_revenue"] * fill_ratio, 2)
-            unbooked_realized = max(0.0, round(row["realized_revenue"] - confirmed_gross * (1.0 - no_show_rate), 2))
+            unbooked_realized = max(
+                0.0,
+                round(row["realized_revenue"] - confirmed_gross * (1.0 - no_show_rate), 2),
+            )
             confirmed_revenues.append(confirmed_gross)
             walkin_revenues.append(unbooked_realized)
 
@@ -94,6 +110,28 @@ class HybridRevenueForecaster:
 
     FEATURES = ["dow", "day_of_year", "month", "is_weekend", "is_holiday", "trend_idx"]
 
+    @staticmethod
+    def _estimate_unbooked_share(
+        history_df: pd.DataFrame, horizon_days: np.ndarray
+    ) -> tuple[np.ndarray, str]:
+        """
+        Estimates the expected share of daily revenue arriving as late/walk-in bookings
+        without reusing generator constants (0.88 / -0.11).
+        """
+        if (
+            "confirmed_calendar_revenue" in history_df.columns
+            and "realized_revenue" in history_df.columns
+        ):
+            valid = history_df[history_df["realized_revenue"] > 0]
+            if len(valid) >= 7:
+                ratios = valid["confirmed_calendar_revenue"] / valid["realized_revenue"]
+                avg_fill = float(np.clip(ratios.median(), 0.15, 0.90))
+                decay_est = float(np.clip(-np.log(max(avg_fill, 0.05)) / 7.0, 0.05, 0.25))
+                return 1.0 - np.exp(-decay_est * horizon_days), "calibrated_from_history"
+
+        # Independent prior heuristic when historical calendar snapshots are unavailable
+        return 1.0 - np.exp(-0.14 * horizon_days), "prior_heuristic"
+
     @classmethod
     def forecast_and_evaluate(
         cls,
@@ -101,19 +139,28 @@ class HybridRevenueForecaster:
         future_df: pd.DataFrame,
         expected_no_show_rate: float = 0.09,
     ) -> dict:
-        pure_gbr = GradientBoostingRegressor(n_estimators=120, max_depth=3, learning_rate=0.08, random_state=42)
+        pure_gbr = GradientBoostingRegressor(
+            n_estimators=120, max_depth=3, learning_rate=0.08, random_state=42
+        )
         pure_gbr.fit(history_df[cls.FEATURES], history_df["realized_revenue"])
         pure_ts_preds = pure_gbr.predict(future_df[cls.FEATURES])
 
-        # Expected fraction of daily revenue arriving as late/walk-in bookings
         avg_horizon_days = np.arange(1, len(future_df) + 1)
-        expected_unbooked_share = 1.0 - 0.88 * np.exp(-0.11 * avg_horizon_days)
+        expected_unbooked_share, fill_curve_source = cls._estimate_unbooked_share(
+            history_df, avg_horizon_days
+        )
 
-        residual_gbr = GradientBoostingRegressor(n_estimators=120, max_depth=3, learning_rate=0.08, random_state=42)
+        residual_gbr = GradientBoostingRegressor(
+            n_estimators=120, max_depth=3, learning_rate=0.08, random_state=42
+        )
         residual_gbr.fit(history_df[cls.FEATURES], history_df["realized_revenue"])
-        predicted_unbooked = np.maximum(0.0, residual_gbr.predict(future_df[cls.FEATURES]) * expected_unbooked_share)
+        predicted_unbooked = np.maximum(
+            0.0, residual_gbr.predict(future_df[cls.FEATURES]) * expected_unbooked_share
+        )
 
-        confirmed_adjusted = future_df["confirmed_calendar_revenue"].values * (1.0 - expected_no_show_rate)
+        confirmed_adjusted = (
+            future_df["confirmed_calendar_revenue"].values * (1.0 - expected_no_show_rate)
+        )
         hybrid_preds = confirmed_adjusted + predicted_unbooked
 
         last_7 = history_df["realized_revenue"].tail(7).values
@@ -121,27 +168,38 @@ class HybridRevenueForecaster:
 
         y_true = future_df["realized_revenue"].values
 
-        mape_naive = round(float(mean_absolute_percentage_error(y_true, naive_preds) * 100), 2)
-        mape_pure_ts = round(float(mean_absolute_percentage_error(y_true, pure_ts_preds) * 100), 2)
-        mape_hybrid = round(float(mean_absolute_percentage_error(y_true, hybrid_preds) * 100), 2)
+        mape_naive = round(
+            float(mean_absolute_percentage_error(y_true, naive_preds) * 100), 2
+        )
+        mape_pure_ts = round(
+            float(mean_absolute_percentage_error(y_true, pure_ts_preds) * 100), 2
+        )
+        mape_hybrid = round(
+            float(mean_absolute_percentage_error(y_true, hybrid_preds) * 100), 2
+        )
 
         daily_breakdown = []
         for i, row in future_df.iterrows():
-            daily_breakdown.append({
-                "date": row["date"].strftime("%Y-%m-%d"),
-                "day_name": row["date"].strftime("%a"),
-                "confirmed_calendar_gross": round(float(row["confirmed_calendar_revenue"]), 2),
-                "confirmed_net_of_noshow": round(float(confirmed_adjusted[i]), 2),
-                "predicted_unbooked_ml": round(float(predicted_unbooked[i]), 2),
-                "hybrid_forecast": round(float(hybrid_preds[i]), 2),
-                "pure_ts_forecast": round(float(pure_ts_preds[i]), 2),
-                "naive_forecast": round(float(naive_preds[i]), 2),
-                "actual_realized": round(float(y_true[i]), 2),
-            })
+            daily_breakdown.append(
+                {
+                    "date": row["date"].strftime("%Y-%m-%d"),
+                    "day_name": row["date"].strftime("%a"),
+                    "confirmed_calendar_gross": round(
+                        float(row["confirmed_calendar_revenue"]), 2
+                    ),
+                    "confirmed_net_of_noshow": round(float(confirmed_adjusted[i]), 2),
+                    "predicted_unbooked_ml": round(float(predicted_unbooked[i]), 2),
+                    "hybrid_forecast": round(float(hybrid_preds[i]), 2),
+                    "pure_ts_forecast": round(float(pure_ts_preds[i]), 2),
+                    "naive_forecast": round(float(naive_preds[i]), 2),
+                    "actual_realized": round(float(y_true[i]), 2),
+                }
+            )
 
         return {
             "expected_no_show_rate": expected_no_show_rate,
             "horizon_days": len(future_df),
+            "fill_curve_source": fill_curve_source,
             "metrics_mape_percent": {
                 "naive_last_week_mape": mape_naive,
                 "pure_time_series_gbr_mape": mape_pure_ts,
