@@ -739,7 +739,7 @@ const baseSpecialists = isAutoService
       body: JSON.stringify({
         client_id: clientId,
         service_id: serviceId,
-        staff_id: selectedStaffId || null, // перевір, чи оголошена selectedStaffId вище
+        staff_id: selectedSpecialist !== 'any' ? activeSpecialistObj?.id || null : null,
         start_time: startTimeIso,
         custom_attributes: payloadAttrs,
         payment_provider: provider,
