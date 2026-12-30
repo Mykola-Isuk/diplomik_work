@@ -2,7 +2,7 @@ import uuid
 import pytest
 from app.services.booking_payment_service import ALLOWED_TRANSITIONS, PaymentGatewayService
 from app.services.report_builder import DynamicReportBuilder
-from ml.revenue_forecaster import SyntheticCRMDataGenerator, HybridRevenueForecaster
+from app.ml.revenue_forecaster import SyntheticCRMDataGenerator, HybridRevenueForecaster
 
 
 def test_state_machine_transitions_lr5():
