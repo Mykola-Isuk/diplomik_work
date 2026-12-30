@@ -316,7 +316,7 @@ async def create_custom_field(
         data_type=payload.data_type,
         is_required=payload.is_required,
         enum_options=payload.enum_options,
-        storage_tier="JSONB",
+        storage_tier="JSON",
     )
     db.add(cf)
     await db.flush()
@@ -375,6 +375,22 @@ async def payment_webhook(
     if not DEBUG and (not x_webhook_signature or not hmac.compare_digest(x_webhook_signature, expected_sig)):
         raise HTTPException(status_code=403, detail="Недійсний HMAC-підпис вебхука")
 
+    try:
+        return await PaymentGatewayService.process_webhook(db, booking_id, success=success)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+@router.post("/tenants/{tenant_id}/bookings/{booking_id}/confirm-payment")
+async def confirm_demo_payment(
+    tenant_id: str,
+    booking_id: str,
+    success: bool = True,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
+    """Оплата з інтерфейсу: захищена JWT та tenant-ізоляцією замість вимкнення HMAC."""
+    _assert_tenant_access(current_user, tenant_id)
     try:
         return await PaymentGatewayService.process_webhook(db, booking_id, success=success)
     except ValueError as e:
@@ -441,24 +457,62 @@ async def force_demote_field(
     return await AdaptiveStorageEngine.demote_cold_field_to_jsonb(db, field_id)
 
 
+@router.post("/adaptive-storage/cool-cold-fields")
+async def trigger_cooling_cycle(
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
+    if current_user.get("role") not in ("PLATFORM_ADMIN", "TENANT_OWNER"):
+        raise HTTPException(403, "Недостатньо прав")
+    results = await AdaptiveStorageEngine.run_background_cooling_cycle(db)
+    return {"cooled_fields": results, "count": len(results)}
+
+
 @router.post("/tenants/{tenant_id}/forecast")
 async def run_revenue_forecast(
     tenant_id: str,
     payload: ForecastRequest,
+    db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(get_current_user),
 ):
     _assert_tenant_access(current_user, tenant_id)
+
+    # Беремо реальні показники тенанта з БД як базові параметри прогнозу
+    bookings = (
+        await db.execute(
+            select(Booking).where(_match_id(Booking.tenant_id, tenant_id))
+        )
+    ).scalars().all()
+
+    effective_ticket = payload.avg_ticket
+    effective_no_show = payload.expected_no_show_rate
+    data_source = "synthetic_default"
+
+    if bookings:
+        prices = [float(b.total_price) for b in bookings if b.total_price]
+        if prices:
+            effective_ticket = round(sum(prices) / len(prices), 2)
+        closed = [b for b in bookings if b.status in ("COMPLETED", "NO_SHOW")]
+        if len(closed) >= 5:
+            no_shows = sum(1 for b in closed if b.status == "NO_SHOW")
+            effective_no_show = round(no_shows / len(closed), 4)
+        data_source = "crm_calibrated_synthetic"
+
     history_df, future_df = SyntheticCRMDataGenerator.generate_history_and_calendar(
         days_history=payload.days_history,
         forecast_horizon=payload.forecast_horizon,
-        avg_ticket=payload.avg_ticket,
-        no_show_rate=payload.expected_no_show_rate,
+        avg_ticket=effective_ticket,
+        no_show_rate=effective_no_show,
     )
-    return HybridRevenueForecaster.forecast_and_evaluate(
+    result = HybridRevenueForecaster.forecast_and_evaluate(
         history_df=history_df,
         future_df=future_df,
-        expected_no_show_rate=payload.expected_no_show_rate,
+        expected_no_show_rate=effective_no_show,
     )
+    result["data_source"] = data_source
+    result["calibrated_avg_ticket"] = effective_ticket
+    result["calibrated_no_show_rate"] = effective_no_show
+    return result
 
 
 DEMO_ACCOUNTS = {

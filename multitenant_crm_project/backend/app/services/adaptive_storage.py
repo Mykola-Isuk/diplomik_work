@@ -1,3 +1,4 @@
+import asyncio
 import re
 import time
 import logging
@@ -7,7 +8,7 @@ from sqlalchemy import text, select, func
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.crm_models import CustomFieldDefinition, FieldUsageMetric, SchemaMigrationLog, Tenant
 from app.core.config import settings
-from app.db.session import engine
+from app.db.session import engine, AsyncSessionLocal
 
 logger = logging.getLogger("adaptive_storage")
 
@@ -27,6 +28,9 @@ PG_CAST_MAP = {
     "ENUM": "TEXT",
 }
 
+# Єдиний канонічний ключ для JSON-рівня зберігання (узгоджено з ENUM у моделі)
+JSON_TIER = "JSON"
+
 
 class AdaptiveStorageEngine:
     """
@@ -44,11 +48,22 @@ class AdaptiveStorageEngine:
         return f"cf_{safe_tenant}_{safe_key}"
 
     @staticmethod
+    def _is_postgres(db: AsyncSession) -> bool:
+        bind = db.get_bind()
+        return bind is not None and bind.dialect.name == "postgresql"
+
+    @staticmethod
     async def _execute_autocommit_ddl(sql_str: str) -> None:
         """Виконує DDL поза транзакцією (необхідно для CREATE/DROP INDEX CONCURRENTLY у PG)."""
         async with engine.connect() as conn:
             conn = await conn.execution_options(isolation_level="AUTOCOMMIT")
             await conn.execute(text(sql_str))
+
+    @classmethod
+    async def _promote_in_background(cls, field_definition_id: UUID) -> None:
+        """Запускає міграцію в окремій сесії, щоб не блокувати основний HTTP-запит."""
+        async with AsyncSessionLocal() as bg_db:
+            await cls.promote_field_to_column(bg_db, field_definition_id)
 
     @classmethod
     async def record_field_access(
@@ -59,6 +74,7 @@ class AdaptiveStorageEngine:
         access_type: str,
         query_ms: float,
         auto_promote: bool = True,
+        run_in_background: bool = True,
     ) -> dict:
         stmt = select(CustomFieldDefinition).where(
             CustomFieldDefinition.tenant_id == tenant_id,
@@ -68,12 +84,11 @@ class AdaptiveStorageEngine:
         if not field_def:
             return {"status": "ignored", "reason": "field_not_found"}
 
-        # Лочимо рядок метрик, щоб уникнути втрати інкрементів при конкурентних запитах
-        m_stmt = (
-            select(FieldUsageMetric)
-            .where(FieldUsageMetric.field_definition_id == field_def.id)
-            .with_for_update()
+        m_stmt = select(FieldUsageMetric).where(
+            FieldUsageMetric.field_definition_id == field_def.id
         )
+        if cls._is_postgres(db):
+            m_stmt = m_stmt.with_for_update()
         metric = (await db.execute(m_stmt)).scalar_one_or_none()
 
         if not metric:
@@ -105,13 +120,19 @@ class AdaptiveStorageEngine:
         await db.commit()
 
         promoted = False
+        migration_scheduled = False
         if (
             auto_promote
-            and field_def.storage_tier == "JSON"
+            and field_def.storage_tier in (JSON_TIER, "JSONB")
             and metric.total_reads_24h >= settings.HOT_FIELD_READ_THRESHOLD
+            and cls._is_postgres(db)
         ):
-            mig_res = await cls.promote_field_to_column(db, field_def.id)
-            promoted = mig_res.get("migrated", False)
+            if run_in_background:
+                asyncio.create_task(cls._promote_in_background(field_def.id))
+                migration_scheduled = True
+            else:
+                mig_res = await cls.promote_field_to_column(db, field_def.id)
+                promoted = mig_res.get("migrated", False)
 
         return {
             "field_key": field_key,
@@ -119,16 +140,21 @@ class AdaptiveStorageEngine:
             "total_reads_24h": metric.total_reads_24h,
             "avg_query_ms": float(metric.avg_query_ms),
             "promoted": promoted,
+            "migration_scheduled": migration_scheduled,
         }
 
     @classmethod
     async def promote_field_to_column(cls, db: AsyncSession, field_definition_id: UUID) -> dict:
+        if not cls._is_postgres(db):
+            return {"migrated": False, "reason": "Adaptive column promotion requires PostgreSQL"}
+
         t0 = time.perf_counter()
         res = await db.execute(
             select(CustomFieldDefinition).where(CustomFieldDefinition.id == field_definition_id)
         )
         field_def = res.scalar_one_or_none()
-        if not field_def or field_def.storage_tier != "JSONB":
+        # Підтримуємо і "JSON", і старе "JSONB", щоб не зламати існуючі записи
+        if not field_def or field_def.storage_tier not in (JSON_TIER, "JSONB"):
             return {"migrated": False, "reason": "Not eligible or already migrated"}
 
         tenant = (
@@ -166,12 +192,14 @@ class AdaptiveStorageEngine:
 
             total_backfilled = 0
             while True:
+                # NULLIF(..., '') IS NOT NULL захищає від нескінченного циклу на порожніх рядках
                 backfill_sql = text(f"""
                     WITH batch AS (
                         SELECT id FROM bookings
                         WHERE tenant_id = :tid
                           AND {col_name} IS NULL
                           AND custom_attributes ? :fkey
+                          AND NULLIF(custom_attributes ->> :fkey, '') IS NOT NULL
                         LIMIT 1000
                         FOR UPDATE SKIP LOCKED
                     )
@@ -184,7 +212,7 @@ class AdaptiveStorageEngine:
                     backfill_sql, {"tid": str(field_def.tenant_id), "fkey": field_def.field_key}
                 )
                 await db.commit()
-                if upd_res.rowcount == 0:
+                if not upd_res.rowcount:
                     break
                 total_backfilled += upd_res.rowcount
 
@@ -227,7 +255,7 @@ class AdaptiveStorageEngine:
             }
         except Exception as exc:
             await db.rollback()
-            field_def.storage_tier = "JSON"
+            field_def.storage_tier = JSON_TIER
             field_def.physical_column_name = None
             await db.commit()
             logger.exception(f"Failed to promote field '{field_def.field_key}': {exc}")
@@ -235,6 +263,9 @@ class AdaptiveStorageEngine:
 
     @classmethod
     async def demote_cold_field_to_jsonb(cls, db: AsyncSession, field_definition_id: UUID) -> dict:
+        if not cls._is_postgres(db):
+            return {"migrated": False, "reason": "Adaptive column demotion requires PostgreSQL"}
+
         t0 = time.perf_counter()
         res = await db.execute(
             select(CustomFieldDefinition).where(CustomFieldDefinition.id == field_definition_id)
@@ -248,7 +279,6 @@ class AdaptiveStorageEngine:
         await db.commit()
 
         try:
-            # Зберігаємо оригінальний тип JSONB (без ::text)
             sync_sql = text(f"""
                 UPDATE bookings
                 SET custom_attributes = jsonb_set(
@@ -268,7 +298,7 @@ class AdaptiveStorageEngine:
             await cls._execute_autocommit_ddl(f"DROP INDEX CONCURRENTLY IF EXISTS {idx_name};")
             await db.execute(text(f"ALTER TABLE bookings DROP COLUMN IF EXISTS {col_name};"))
 
-            field_def.storage_tier = "JSON"
+            field_def.storage_tier = JSON_TIER
             field_def.physical_column_name = None
             field_def.updated_at = datetime.now(timezone.utc)
 
@@ -300,6 +330,9 @@ class AdaptiveStorageEngine:
 
     @classmethod
     async def run_background_cooling_cycle(cls, db: AsyncSession) -> list[dict]:
+        if not cls._is_postgres(db):
+            return []
+
         cutoff = datetime.now(timezone.utc) - timedelta(days=settings.COLD_FIELD_DAYS_THRESHOLD)
         stmt = (
             select(CustomFieldDefinition)

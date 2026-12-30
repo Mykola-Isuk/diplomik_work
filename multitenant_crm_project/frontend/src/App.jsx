@@ -597,7 +597,7 @@ const baseSpecialists = isAutoService
     syncStorage('crm_business_privacy', updated, setPrivacyPolicyMap);
   };
 
-  // Перегляд приватних даних бізнесу головним адміном + обов'язкове сповіщення власнику
+ // Перегляд приватних даних бізнесу головним адміном + обов'язкове сповіщення власнику
   const handleViewPrivateBusinessData = (tenantObj) => {
     if (!isPlatformAdmin) return;
     const policy = privacyPolicyMap[tenantObj.id] || { ownerGranted: false, adminApprovals: [] };
@@ -666,6 +666,19 @@ const baseSpecialists = isAutoService
     }
   };
 
+  const getAuthToken = () =>
+    localStorage.getItem('crm_token') ||
+    localStorage.getItem('token') ||
+    localStorage.getItem('access_token');
+
+  const getAuthHeaders = (withJson = false) => {
+    const token = getAuthToken();
+    return {
+      ...(withJson ? { 'Content-Type': 'application/json' } : {}),
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    };
+  };
+
   const handleCreateBooking = async (e) => {
     e.preventDefault();
     if (!isSubscriptionActive) {
@@ -720,21 +733,13 @@ const baseSpecialists = isAutoService
       return;
     }
 
-    const token =
-      localStorage.getItem('crm_token') ||
-      localStorage.getItem('token') ||
-      localStorage.getItem('access_token');
-
     const res = await fetch(`${API}/tenants/${selectedTenantId}/bookings`, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        ...(token ? { Authorization: `Bearer ${token}` } : {}),
-      },
+      headers: getAuthHeaders(true),
       body: JSON.stringify({
         client_id: clientId,
         service_id: serviceId,
-        staff_id: selectedStaffId || null, // <-- заміни на свою змінну вибору майстра (якщо вона є)
+        staff_id: selectedStaffId || null, // перевір, чи оголошена selectedStaffId вище
         start_time: startTimeIso,
         custom_attributes: payloadAttrs,
         payment_provider: provider,
@@ -756,8 +761,20 @@ const baseSpecialists = isAutoService
   };
 
   const handleSimulatePay = async (bookingId) => {
-    await fetch(`${API}/bookings/${bookingId}/pay-webhook?success=true`, { method: 'POST' });
-    setCreatedPayment((prev) => prev ? { ...prev, payment: { ...prev.payment, status: 'PAID' } } : null);
+    const res = await fetch(
+      `${API}/tenants/${selectedTenantId}/bookings/${bookingId}/confirm-payment?success=true`,
+      {
+        method: 'POST',
+        headers: getAuthHeaders(),
+      }
+    );
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      return alert(err.detail || 'Не вдалося підтвердити оплату');
+    }
+    setCreatedPayment((prev) =>
+      prev ? { ...prev, payment: { ...prev.payment, status: 'PAID' } } : null
+    );
     await loadOverview(selectedTenantId);
     await loadAllUserBookings(tenants);
   };
@@ -766,9 +783,10 @@ const baseSpecialists = isAutoService
     const tid = tenantIdOverride || selectedTenantId;
     const res = await fetch(`${API}/tenants/${tid}/bookings/${bookingId}/status/${targetStatus}`, {
       method: 'POST',
+      headers: getAuthHeaders(),
     });
     if (!res.ok) {
-      const err = await res.json();
+      const err = await res.json().catch(() => ({}));
       return alert(err.detail || 'Недозволений перехід статусу');
     }
     await loadOverview(selectedTenantId);
@@ -841,21 +859,23 @@ const baseSpecialists = isAutoService
     const { booking, scenario } = confirmCancelModal;
     const tid = booking.tenant_id || selectedTenantId;
     const outcome = buildResolutionOutcome(booking, scenario);
+    const targetStatus = scenario === 'NO_SHOW' ? 'NO_SHOW' : 'CANCELLED';
 
     setIsCancelling(true);
     try {
       if (!String(booking.id).startsWith('loc_bk_')) {
-        const res = await fetch(`${API}/tenants/${tid}/bookings/${booking.id}/status/CANCELLED`, {
+        const res = await fetch(`${API}/tenants/${tid}/bookings/${booking.id}/status/${targetStatus}`, {
           method: 'POST',
+          headers: getAuthHeaders(),
         });
         if (!res.ok) {
-          const err = await res.json();
-          alert(err.detail || 'Не вдалося скасувати запис');
+          const err = await res.json().catch(() => ({}));
+          alert(err.detail || 'Не вдалося оновити статус запису');
           return;
         }
       } else {
         setAllMyBookings((prev) =>
-          prev.map((item) => (item.id === booking.id ? { ...item, status: 'CANCELLED' } : item))
+          prev.map((item) => (item.id === booking.id ? { ...item, status: targetStatus } : item))
         );
       }
 
@@ -871,60 +891,70 @@ const baseSpecialists = isAutoService
 
   const handleAddCustomField = async (e) => {
     e.preventDefault();
-    await fetch(`${API}/tenants/${selectedTenantId}/custom-fields`, {
+    const res = await fetch(`${API}/tenants/${selectedTenantId}/custom-fields`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: getAuthHeaders(true),
       body: JSON.stringify({
         field_key: newFieldKey,
         label: newFieldLabel,
         data_type: newFieldType,
       }),
     });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      return alert(err.detail || 'Не вдалося додати поле');
+    }
     setNewFieldKey('');
     setNewFieldLabel('');
     loadOverview(selectedTenantId);
   };
 
   const handleRunReport = async () => {
-  if (!selectedTenantId || String(selectedTenantId).startsWith('local_tenant_')) {
-    return;
-  }
-  const token = localStorage.getItem('crm_token') || localStorage.getItem('token') || localStorage.getItem('access_token');
-  const res = await fetch(`${API}/tenants/${selectedTenantId}/reports/dynamic`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
-    },
-    body: JSON.stringify({ group_by_field: reportGroupField, auto_promote: true }),
-  });
-  if (!res.ok) {
-    console.error('Report error:', res.status, await res.text());
-    return;
-  }
-  const data = await res.json();
-  setReportResult(data);
-  loadOverview(selectedTenantId);
-};
+    if (!selectedTenantId || String(selectedTenantId).startsWith('local_tenant_')) {
+      return;
+    }
+    const res = await fetch(`${API}/tenants/${selectedTenantId}/reports/dynamic`, {
+      method: 'POST',
+      headers: getAuthHeaders(true),
+      body: JSON.stringify({ group_by_field: reportGroupField, auto_promote: true }),
+    });
+    if (!res.ok) {
+      console.error('Report error:', res.status, await res.text());
+      return;
+    }
+    const data = await res.json();
+    setReportResult(data);
+    loadOverview(selectedTenantId);
+  };
 
- const handleManualPromote = async (fieldId) => {
-  const token = localStorage.getItem('crm_token') || localStorage.getItem('token') || localStorage.getItem('access_token');
-  await fetch(`${API}/adaptive-storage/fields/${fieldId}/promote`, {
-    method: 'POST',
-    headers: token ? { Authorization: `Bearer ${token}` } : {},
-  });
-  loadOverview(selectedTenantId);
-};
+  const handleManualPromote = async (fieldId) => {
+    const res = await fetch(`${API}/adaptive-storage/fields/${fieldId}/promote`, {
+      method: 'POST',
+      headers: getAuthHeaders(),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      return alert(err.detail || 'Не вдалося перенести поле в колонку');
+    }
+    loadOverview(selectedTenantId);
+  };
 
   const handleManualDemote = async (fieldId) => {
-    await fetch(`${API}/adaptive-storage/fields/${fieldId}/demote`, { method: 'POST' });
+    const res = await fetch(`${API}/adaptive-storage/fields/${fieldId}/demote`, {
+      method: 'POST',
+      headers: getAuthHeaders(),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      return alert(err.detail || 'Не вдалося повернути поле в JSONB');
+    }
     loadOverview(selectedTenantId);
   };
 
   const handleRunForecast = async () => {
     const res = await fetch(`${API}/tenants/${selectedTenantId}/forecast`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: getAuthHeaders(true),
       body: JSON.stringify({
         days_history: 180,
         forecast_horizon: 14,
@@ -932,6 +962,10 @@ const baseSpecialists = isAutoService
         avg_ticket: 850,
       }),
     });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      return alert(err.detail || 'Не вдалося побудувати прогноз');
+    }
     setForecastData(await res.json());
   };
 
