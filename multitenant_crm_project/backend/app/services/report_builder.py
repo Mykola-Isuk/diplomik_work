@@ -10,6 +10,7 @@ from app.services.adaptive_storage import AdaptiveStorageEngine
 class DynamicReportBuilder:
     """
     Dynamic Report Builder on Custom Tenant Fields.
+    Supports both PostgreSQL and SQLite dialects.
     Automatically switches SQL expression between JSON and physical indexed column
     depending on storage_tier, and feeds real query latency + access telemetry
     back to AdaptiveStorageEngine.
@@ -20,6 +21,23 @@ class DynamicReportBuilder:
         if not re.match(r"^[a-zA-Z0-9_]{1,64}$", key):
             raise ValueError(f"Unsafe field identifier rejected (SQLi protection): {key}")
         return key
+
+    @staticmethod
+    def _is_postgres(db: AsyncSession) -> bool:
+        try:
+            return db.get_bind().dialect.name == "postgresql"
+        except Exception:
+            return True
+
+    @classmethod
+    def _json_extract_expr(cls, is_pg: bool, field_key: str) -> str:
+        if is_pg:
+            return f"b.custom_attributes ->> '{field_key}'"
+        return f"json_extract(b.custom_attributes, '$.{field_key}')"
+
+    @classmethod
+    def _cast_text(cls, is_pg: bool, expr: str) -> str:
+        return f"{expr}::text" if is_pg else f"CAST({expr} AS TEXT)"
 
     @classmethod
     async def run_custom_field_report(
@@ -38,6 +56,8 @@ class DynamicReportBuilder:
             sort_by = "total_revenue"
         sort_dir = "ASC" if sort_dir.upper() == "ASC" else "DESC"
 
+        is_pg = cls._is_postgres(db)
+
         stmt = select(CustomFieldDefinition).where(CustomFieldDefinition.tenant_id == tenant_id)
         fields = {f.field_key: f for f in (await db.execute(stmt)).scalars().all()}
 
@@ -46,7 +66,7 @@ class DynamicReportBuilder:
             dim_expr = f"b.{group_def.physical_column_name}"
             dim_source = f"INDEXED_COLUMN ({group_def.physical_column_name})"
         else:
-            dim_expr = f"b.custom_attributes ->> '{group_by_field}'"
+            dim_expr = cls._json_extract_expr(is_pg, group_by_field)
             dim_source = "JSON (custom_attributes)"
 
         where_clauses = ["b.tenant_id = :tenant_id", "b.status IN ('CONFIRMED', 'IN_PROGRESS', 'COMPLETED')"]
@@ -57,23 +77,31 @@ class DynamicReportBuilder:
             filter_field = cls._validate_identifier(filter_field)
             filter_def = fields.get(filter_field)
             if filter_def and filter_def.storage_tier == "INDEXED_COLUMN" and filter_def.physical_column_name:
-                f_expr = f"b.{filter_def.physical_column_name}::text"
+                f_expr = cls._cast_text(is_pg, f"b.{filter_def.physical_column_name}")
             else:
-                f_expr = f"b.custom_attributes ->> '{filter_field}'"
+                f_expr = cls._json_extract_expr(is_pg, filter_field)
             where_clauses.append(f"{f_expr} = :filter_val")
             params["filter_val"] = str(filter_value)
 
+        dim_text = cls._cast_text(is_pg, dim_expr)
+        if is_pg:
+            rev_expr = "COALESCE(SUM(b.total_price), 0)::numeric(12,2)"
+            avg_expr = "COALESCE(AVG(b.total_price), 0)::numeric(10,2)"
+        else:
+            rev_expr = "ROUND(COALESCE(SUM(b.total_price), 0), 2)"
+            avg_expr = "ROUND(COALESCE(AVG(b.total_price), 0), 2)"
+
         sql = text(f"""
             SELECT
-                COALESCE({dim_expr}::text, 'Не вказано') AS dimension,
+                COALESCE({dim_text}, 'Не вказано') AS dimension,
                 COUNT(b.id) AS booking_count,
-                COALESCE(SUM(b.total_price), 0)::numeric(12,2) AS total_revenue,
-                COALESCE(AVG(b.total_price), 0)::numeric(10,2) AS avg_ticket
+                {rev_expr} AS total_revenue,
+                {avg_expr} AS avg_ticket
             FROM bookings b
             WHERE {' AND '.join(where_clauses)}
             GROUP BY dimension
             ORDER BY {sort_by} {sort_dir}
-            LIMIT 100;
+            LIMIT 100
         """)
 
         t0 = time.perf_counter()
@@ -103,6 +131,7 @@ class DynamicReportBuilder:
             "tenant_id": str(tenant_id),
             "group_by_field": group_by_field,
             "storage_engine_used": dim_source,
+            "dialect": "postgresql" if is_pg else "sqlite",
             "execution_time_ms": elapsed_ms,
             "rows": rows,
             "adaptive_telemetry": telemetry,

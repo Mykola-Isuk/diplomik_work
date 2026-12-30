@@ -1,22 +1,24 @@
 import React, { useState } from 'react';
 import {
-  Layers, ShieldCheck, UserPlus, Building2, LogIn,
-  Wrench, Scissors, MapPin, CreditCard, CheckCircle2, Lock
+  Layers, UserPlus, Building2, LogIn,
+  CreditCard, Lock
 } from 'lucide-react';
 
 const DEMO_ACCOUNTS = [
   {
     id: 'demo_client',
-    full_name: 'Іван Петренко (Клієнт)',
-    email: 'client@demo.ua',
+    full_name: 'Андрій Шевченко (Клієнт)',
+    email: 'client@automaster.ua',
+    password: 'client123',
     role: 'CLIENT',
     allowed_tabs: ['catalog', 'booking', 'my_bookings'],
     badge: 'Клієнт',
   },
   {
     id: 'demo_owner_auto',
-    full_name: 'Олег Бондаренко (Власник СТО)',
-    email: 'owner.auto@demo.ua',
+    full_name: 'Олександр Ковальчук (Власник СТО)',
+    email: 'owner@automaster.ua',
+    password: 'owner123',
     role: 'TENANT_OWNER',
     tenant_slug_hint: 'auto',
     allowed_tabs: ['booking', 'my_bookings', 'team_billing', 'schema', 'reports', 'forecast'],
@@ -25,7 +27,8 @@ const DEMO_ACCOUNTS = [
   {
     id: 'demo_platform_admin',
     full_name: 'Системний Адміністратор Платформи',
-    email: 'root@adaptivecrm.ua',
+    email: 'admin@crm.ua',
+    password: 'admin123',
     role: 'PLATFORM_ADMIN',
     allowed_tabs: ['platform_admin', 'booking', 'my_bookings', 'schema', 'reports', 'forecast'],
     badge: 'Головний адмін',
@@ -71,11 +74,16 @@ export function LoginScreen({ apiBase, onLoginSuccess }) {
     }
   };
 
-  const completeLogin = (userObj) => {
+  const completeLogin = (userObj, token = null) => {
     const blocked = getBlockedIds();
     if (blocked.includes(userObj.id) || (userObj.tenant_id && blocked.includes(`tenant_${userObj.tenant_id}`))) {
       setError('Цей акаунт або бізнес заблоковано головним адміністратором платформи.');
       return;
+    }
+    if (token) {
+      localStorage.setItem('crm_token', token);
+    } else {
+      localStorage.removeItem('crm_token');
     }
     localStorage.setItem('crm_user', JSON.stringify(userObj));
     onLoginSuccess(userObj);
@@ -102,7 +110,11 @@ export function LoginScreen({ apiBase, onLoginSuccess }) {
       });
       if (res.ok) {
         const data = await res.json();
-        completeLogin(data.user || data);
+        const token = data.access_token || data.token || null;
+        if (!token) {
+          console.warn('AUTH RESPONSE (no token):', data);
+        }
+        completeLogin(data.user || data, token);
         return;
       }
       setError('Невірний email або пароль. Спробуйте увійти через швидкий вхід або зареєструйтеся.');
@@ -115,25 +127,31 @@ export function LoginScreen({ apiBase, onLoginSuccess }) {
 
   const handleDemoLogin = async (demo) => {
     setError('');
-    let resolvedTenantId = demo.tenant_id || '';
-    if (!resolvedTenantId && demo.tenant_slug_hint) {
-      try {
-        const res = await fetch(`${apiBase}/tenants`);
-        if (res.ok) {
-          const list = await res.json();
-          const match = list.find((t) =>
-            String(t.business_type || t.slug || '').toLowerCase().includes(demo.tenant_slug_hint)
-          );
-          if (match) resolvedTenantId = match.id;
+    try {
+      const res = await fetch(`${apiBase}/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: demo.email, password: demo.password }),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        console.log('AUTH RESPONSE:', data);
+        const token = data.access_token || data.token || null;
+        if (!token) {
+          setError('Сервер не повернув JWT-токен (access_token). Перевірте консоль.');
+          return;
         }
-      } catch {
-        // fallback
+        const serverUser = data.user || demo;
+        completeLogin(
+          { ...demo, ...serverUser, tenant_id: serverUser.tenant_id || '' },
+          token
+        );
+        return;
       }
+      setError('Не вдалося отримати JWT-токен від сервера для демо-акаунта.');
+    } catch {
+      setError('Сервер недоступний. Перевірте, чи запущено backend.');
     }
-    completeLogin({
-      ...demo,
-      tenant_id: resolvedTenantId,
-    });
   };
 
   const handleRegisterClient = (e) => {
@@ -207,7 +225,6 @@ export function LoginScreen({ apiBase, onLoginSuccess }) {
       };
       localStorage.setItem('crm_custom_tenants', JSON.stringify([...localTenants, newTenantRecord]));
 
-      // Зберігаємо підписку нового бізнесу (оплачено перший місяць)
       const subs = JSON.parse(localStorage.getItem('crm_business_subscriptions') || '{}');
       subs[createdTenantId] = {
         plan: bizPlan,

@@ -14,12 +14,16 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.db.session import get_db
 from app.ml.revenue_forecaster import HybridRevenueForecaster, SyntheticCRMDataGenerator
 from app.models.crm_models import (
+    AccountModeration,
     Booking,
     CustomFieldDefinition,
     FieldUsageMetric,
+    PrivacyAuditLog,
     SchemaMigrationLog,
     Service,
+    StaffMember,
     Tenant,
+    TenantSubscription,
     User,
 )
 from app.services.adaptive_storage import AdaptiveStorageEngine
@@ -90,6 +94,26 @@ class ForecastRequest(BaseModel):
 class LoginRequest(BaseModel):
     email: str
     password: str
+
+
+class StaffCreateRequest(BaseModel):
+    full_name: str
+    role_type: str = "MASTER"
+    specialty: str | None = None
+    email: str | None = None
+
+
+class SubscriptionUpdateRequest(BaseModel):
+    plan: str = "PRO"
+    status: str = "ACTIVE"
+    price: float = 1990.0
+    days: int = 30
+
+
+class PrivacyAuditRequest(BaseModel):
+    owner_granted: bool = False
+    admin_approvals_count: int = 0
+    reason: str | None = None
 
 
 def _create_jwt(payload: dict) -> str:
@@ -316,7 +340,7 @@ async def create_custom_field(
         data_type=payload.data_type,
         is_required=payload.is_required,
         enum_options=payload.enum_options,
-        storage_tier="JSON",
+        storage_tier="JSONB",
     )
     db.add(cf)
     await db.flush()
@@ -513,6 +537,231 @@ async def run_revenue_forecast(
     result["calibrated_avg_ticket"] = effective_ticket
     result["calibrated_no_show_rate"] = effective_no_show
     return result
+
+
+# --- Серверний CRUD замість localStorage ---
+
+@router.get("/tenants/{tenant_id}/staff")
+async def list_staff(
+    tenant_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
+    _assert_tenant_access(current_user, tenant_id)
+    rows = (
+        await db.execute(
+            select(StaffMember).where(_match_id(StaffMember.tenant_id, tenant_id))
+        )
+    ).scalars().all()
+    return [
+        {
+            "id": str(r.id),
+            "tenant_id": str(r.tenant_id),
+            "full_name": r.full_name,
+            "role_type": r.role_type,
+            "specialty": r.specialty,
+            "email": r.email,
+            "created_at": r.created_at.isoformat() if r.created_at else None,
+        }
+        for r in rows
+    ]
+
+
+@router.post("/tenants/{tenant_id}/staff")
+async def create_staff(
+    tenant_id: str,
+    payload: StaffCreateRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
+    _assert_tenant_access(current_user, tenant_id)
+    if current_user.get("role") not in ("TENANT_OWNER", "PLATFORM_ADMIN"):
+        raise HTTPException(status_code=403, detail="Тільки власник може додавати персонал")
+    member = StaffMember(
+        tenant_id=_coerce_fk(StaffMember.tenant_id, tenant_id),
+        full_name=payload.full_name.strip(),
+        role_type=payload.role_type,
+        specialty=payload.specialty,
+        email=payload.email,
+    )
+    db.add(member)
+    await db.commit()
+    await db.refresh(member)
+    return {
+        "id": str(member.id),
+        "tenant_id": str(member.tenant_id),
+        "full_name": member.full_name,
+        "role_type": member.role_type,
+        "specialty": member.specialty,
+        "email": member.email,
+        "created_at": member.created_at.isoformat() if member.created_at else None,
+    }
+
+
+@router.get("/tenants/{tenant_id}/subscription")
+async def get_subscription(
+    tenant_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
+    _assert_tenant_access(current_user, tenant_id)
+    sub = (
+        await db.execute(
+            select(TenantSubscription).where(_match_id(TenantSubscription.tenant_id, tenant_id))
+        )
+    ).scalar_one_or_none()
+    if not sub:
+        return {
+            "tenant_id": str(tenant_id),
+            "plan": "PRO",
+            "status": "ACTIVE",
+            "price": 1990.0,
+            "paid_until": (datetime.now(timezone.utc) + timedelta(days=25)).isoformat(),
+        }
+    return {
+        "tenant_id": str(sub.tenant_id),
+        "plan": sub.plan,
+        "status": sub.status,
+        "price": float(sub.price),
+        "paid_until": sub.paid_until.isoformat() if sub.paid_until else None,
+    }
+
+
+@router.put("/tenants/{tenant_id}/subscription")
+async def update_subscription(
+    tenant_id: str,
+    payload: SubscriptionUpdateRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
+    _assert_tenant_access(current_user, tenant_id)
+    if current_user.get("role") not in ("TENANT_OWNER", "PLATFORM_ADMIN"):
+        raise HTTPException(status_code=403, detail="Недостатньо прав для зміни підписки")
+    sub = (
+        await db.execute(
+            select(TenantSubscription).where(_match_id(TenantSubscription.tenant_id, tenant_id))
+        )
+    ).scalar_one_or_none()
+    paid_until = datetime.now(timezone.utc) + timedelta(days=payload.days)
+    if not sub:
+        sub = TenantSubscription(
+            tenant_id=_coerce_fk(TenantSubscription.tenant_id, tenant_id),
+            plan=payload.plan,
+            status=payload.status,
+            price=payload.price,
+            paid_until=paid_until,
+        )
+        db.add(sub)
+    else:
+        sub.plan = payload.plan
+        sub.status = payload.status
+        sub.price = payload.price
+        sub.paid_until = paid_until
+    await db.commit()
+    return {
+        "tenant_id": str(sub.tenant_id),
+        "plan": sub.plan,
+        "status": sub.status,
+        "price": float(sub.price),
+        "paid_until": sub.paid_until.isoformat() if sub.paid_until else None,
+    }
+
+
+@router.get("/admin/moderation")
+async def list_moderation(
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
+    if current_user.get("role") != "PLATFORM_ADMIN":
+        raise HTTPException(status_code=403, detail="Потрібні права PLATFORM_ADMIN")
+    rows = (await db.execute(select(AccountModeration))).scalars().all()
+    return {
+        "blocked": [r.entity_key for r in rows if r.is_blocked],
+        "deleted": [r.entity_key for r in rows if r.is_deleted],
+    }
+
+
+@router.post("/admin/moderation/{entity_key}/toggle-block")
+async def toggle_block(
+    entity_key: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
+    if current_user.get("role") != "PLATFORM_ADMIN":
+        raise HTTPException(status_code=403, detail="Потрібні права PLATFORM_ADMIN")
+    rec = (
+        await db.execute(
+            select(AccountModeration).where(AccountModeration.entity_key == entity_key)
+        )
+    ).scalar_one_or_none()
+    if not rec:
+        rec = AccountModeration(entity_key=entity_key, is_blocked=True)
+        db.add(rec)
+    else:
+        rec.is_blocked = not rec.is_blocked
+        rec.updated_at = datetime.now(timezone.utc)
+    await db.commit()
+    return {"entity_key": entity_key, "is_blocked": rec.is_blocked}
+
+
+@router.get("/tenants/{tenant_id}/privacy-audit")
+async def list_privacy_audit(
+    tenant_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
+    _assert_tenant_access(current_user, tenant_id)
+    rows = (
+        await db.execute(
+            select(PrivacyAuditLog)
+            .where(_match_id(PrivacyAuditLog.tenant_id, tenant_id))
+            .order_by(PrivacyAuditLog.viewed_at.desc())
+        )
+    ).scalars().all()
+    return [
+        {
+            "id": str(r.id),
+            "tenant_id": str(r.tenant_id),
+            "viewer_name": r.viewer_name,
+            "reason": r.reason,
+            "owner_granted": r.owner_granted,
+            "admin_approvals_count": r.admin_approvals_count,
+            "viewed_at": r.viewed_at.isoformat() if r.viewed_at else None,
+        }
+        for r in rows
+    ]
+
+
+@router.post("/tenants/{tenant_id}/privacy-audit")
+async def log_privacy_access(
+    tenant_id: str,
+    payload: PrivacyAuditRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
+    if current_user.get("role") != "PLATFORM_ADMIN":
+        raise HTTPException(status_code=403, detail="Потрібні права PLATFORM_ADMIN")
+    if not payload.owner_granted and payload.admin_approvals_count < 6:
+        raise HTTPException(status_code=403, detail="Потрібен дозвіл власника або консенсус 6/6 адмінів")
+    entry = PrivacyAuditLog(
+        tenant_id=_coerce_fk(PrivacyAuditLog.tenant_id, tenant_id),
+        viewer_name=current_user.get("sub", "Platform Admin"),
+        reason=payload.reason or ("Прямий дозвіл власника" if payload.owner_granted else "Консенсус 6/6 адмінів"),
+        owner_granted=payload.owner_granted,
+        admin_approvals_count=payload.admin_approvals_count,
+    )
+    db.add(entry)
+    await db.commit()
+    await db.refresh(entry)
+    return {
+        "id": str(entry.id),
+        "tenant_id": str(entry.tenant_id),
+        "viewer_name": entry.viewer_name,
+        "reason": entry.reason,
+        "owner_granted": entry.owner_granted,
+        "admin_approvals_count": entry.admin_approvals_count,
+        "viewed_at": entry.viewed_at.isoformat() if entry.viewed_at else None,
+    }
 
 
 DEMO_ACCOUNTS = {
